@@ -50,7 +50,7 @@ enum RunnerMain {
                 }
             }
         } catch {
-            // exit on fatal error
+            print("Fatal error: \(error)")
         }
     }
 
@@ -83,20 +83,35 @@ enum RunnerMain {
         }
         return ClaimedJob(jobId: jobId, spec: spec)
     }
+    
+    static func createWorkspace(jobId: String) -> URL {
+        let tmp = FileManager.default.temporaryDirectory
+        let workspace = tmp.appendingPathComponent("corequeue_jobs").appendingPathComponent(jobId)
+        try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        return workspace
+    }
+    
+    static func cleanupWorkspace(workspace: URL) {
+        try? FileManager.default.removeItem(at: workspace)
+    }
 
     static func runJob(apiBase: URL, runnerId: String, job: ClaimedJob) async throws {
         let startedURL = apiBase.appendingPathComponent("/runners/started")
         _ = try await HTTP.request(startedURL, method: "POST", jsonBody: ["job_id": job.jobId, "runner_id": runnerId])
+        
+        let workspace = createWorkspace(jobId: job.jobId)
+        defer { cleanupWorkspace(workspace: workspace) }
 
         var exitCode: Int32 = 0
         
         let image = job.spec["image"] as? String
+        let env = job.spec["env"] as? [String: String]
         
         if let runtime = job.spec["runtime"] as? [String: Any], let entry = runtime["entrypoint"] as? String {
             if let image = image {
-                exitCode = await spawnDocker(image: image, command: entry, apiBase: apiBase, jobId: job.jobId)
+                exitCode = await spawnDocker(image: image, command: entry, env: env, workspace: workspace, apiBase: apiBase, jobId: job.jobId)
             } else {
-                exitCode = await spawnShell(command: entry, apiBase: apiBase, jobId: job.jobId)
+                exitCode = await spawnShell(command: entry, env: env, workspace: workspace, apiBase: apiBase, jobId: job.jobId)
             }
         }
 
@@ -105,7 +120,13 @@ enum RunnerMain {
 
         if let artifacts = job.spec["artifacts"] as? [String] {
             for pattern in artifacts {
-                let path = NSString(string: pattern).expandingTildeInPath
+                var path: String
+                if pattern.hasPrefix("/") {
+                     path = pattern
+                } else {
+                     path = workspace.appendingPathComponent(pattern).path
+                }
+                
                 if FileManager.default.fileExists(atPath: path) {
                     let url = apiBase.appendingPathComponent("/jobs/\(job.jobId)/artifacts")
                     if let data = FileManager.default.contents(atPath: path) {
@@ -128,10 +149,20 @@ enum RunnerMain {
         }
     }
 
-    static func spawnShell(command: String, apiBase: URL, jobId: String) async -> Int32 {
+    static func spawnShell(command: String, env: [String: String]?, workspace: URL, apiBase: URL, jobId: String) async -> Int32 {
         let process = Process()
         process.launchPath = "/bin/zsh"
         process.arguments = ["-lc", command]
+        process.currentDirectoryURL = workspace
+        
+        var newEnv = ProcessInfo.processInfo.environment
+        if let env = env {
+            for (k, v) in env {
+                newEnv[k] = v
+            }
+        }
+        process.environment = newEnv
+        
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -153,10 +184,30 @@ enum RunnerMain {
         return process.terminationStatus
     }
     
-    static func spawnDocker(image: String, command: String, apiBase: URL, jobId: String) async -> Int32 {
+    static func spawnDocker(image: String, command: String, env: [String: String]?, workspace: URL, apiBase: URL, jobId: String) async -> Int32 {
         let process = Process()
         process.launchPath = "/usr/local/bin/docker"
-        process.arguments = ["run", "--rm", image, "/bin/sh", "-c", command]
+    
+        var args = ["run", "--rm"]
+        
+        args.append("-v")
+        args.append("\(workspace.path):/app")
+        args.append("-w")
+        args.append("/app")
+        
+        if let env = env {
+            for (k, v) in env {
+                args.append("-e")
+                args.append("\(k)=\(v)")
+            }
+        }
+        
+        args.append(image)
+        args.append("/bin/sh")
+        args.append("-c")
+        args.append(command)
+        
+        process.arguments = args
         
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -165,7 +216,6 @@ enum RunnerMain {
         do {
             try process.run()
         } catch {
-            // Fallback if docker is not in /usr/local/bin
             process.launchPath = "/usr/bin/docker"
             try? process.run()
         }
